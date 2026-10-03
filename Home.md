@@ -19,5 +19,6 @@ Deep dives into RAPIO's modular design utilizing modern C++11 memory management.
 ## 💻 Developer Guide
 Resources for compiling, testing, and extending the RAPIO codebase.
 
+*   **[Sparse Data FAQ](Sparse):** How custom sparse/unsparse special MRMS data works.
 *   **[Build System](Developer-Guide-Build-System):** Instructions for compiling RAPIO using CMake or the standard `autogen.sh` workflow.
 *   **[Examples & Tests](Examples-and-Tests):** Guides on using the `rexample` targets (`rsimplealg`, `rsimpleprogram`, `rgribexample`) and executing the BOOST-based unit test suite.
