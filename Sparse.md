@@ -25,6 +25,33 @@ Global defaults for the sparse modes and thresholds are defined inside your glob
 *   **`mode`**: Accepts `none`, `guess`, `hard`, or `force`.
 *   **`threshold`**: A float value between `0.0` and `1.0` representing the maximum acceptable ratio of sparse data size to original data size. 
 
+## Overriding Sparse Settings in Code
+
+While `rapiosettings.xml` defines the global default behavior, you can override the sparse mode and threshold on a per-write basis within your algorithm. This is useful if specific products require stricter compression thresholds or need to bypass sparsification entirely.
+
+To do this, configure an `IOConfig` object and pass it into `writeOutputProduct`. 
+
+```cpp
+#include <rIOConfig.h>
+#include <rRAPIOAlgorithm.h>
+
+void MyAlgorithm::processVolume(std::shared_ptr<LatLonHeightGrid> myGrid) 
+{
+    // Create an IOConfig object for this specific write operation
+    IOConfig outputConfig;
+
+    // Override the global sparse mode (Options: None, Guess, Hard, Force)
+    outputConfig.setSparseMode(IOConfig::SparseMode::Hard);
+
+    // Set a custom threshold (e.g., 0.50 means the sparse data must be 
+    // 50% or less of the original size, otherwise it remains uncompressed)
+    outputConfig.setSparseThreshold(0.50f);
+
+    // Write the product using the custom configuration
+    writeOutputProduct("MyGridProduct", myGrid, outputConfig);
+}
+```
+
 ## Developer API
 
 The sparse operations are accessible via the `DataGrid` API and are typically invoked during pre-write or post-read phases.
