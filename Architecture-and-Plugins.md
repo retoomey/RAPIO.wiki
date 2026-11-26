@@ -1,34 +1,109 @@
 # Architecture & Plugins
 
-RAPIO is structured into modular components to decouple algorithm logic from data ingestion and output mechanisms.
+RAPIO decouples scientific algorithm logic from data ingestion, scheduling, format serialization, and downstream notifications. Almost all core infrastructure lives under `base/` and compiles into `librapio`.
 
-## Watchers and Indexes
-RAPIO monitors incoming data through various `WatcherType` implementations in the event loop:
-* **FAMWatcher:** Uses Linux inotify to monitor directories for new files without continuous polling.
-* **DirWatcher:** Utilizes standard time-based IO polling for directory updates.
-* **WebIndexWatcher:** Polls a remote web server for new metadata records.
-* **EXEWatcher** Monitors external executables for real-time data streams.
-* **RedisWatcher** Monitors Redis channels for real-time data streams.
+---
 
-## Command Line Plugins
-The `base/plugin` directory contains modules that integrate directly into the `RAPIOProgram` lifecycle to handle automated tasks:
-* **PluginIngestor:** Manages connections to multiple data sources via configured index protocols.
-* **PluginNotifier:** Triggers downstream notifications via `.fml` files, external executables, or AWS when new products are generated.
-* **PluginHeartbeat:** Provides cron-formatted synchronization and timing pulses to keep algorithms running on strict schedules.
+## Class Hierarchy & Execution Lifecycle
 
-## IO Modules
-RAPIO manages incoming and outgoing data formats through optionally compiled dynamic libraries:
-* **IONetcdf:** Reads and writes general non-grouped NetCDF files as well as NSSL-formatted NetCDF files.
-* **IOHMRG:** Reads and writes NSSL HMET MRMS binary files, utilizing division scaling to store floats into two bytes for speed and memory reduction.
-* **IOTEXT:** Outputs NSSL format data to text formats, functioning similarly to the NetCDF `ncdump` tool for basic data dumping.
-* **IOWgrib:** Reads GRIB2 format files that utilizes the `wgrib2` library and NCEPLIBS-g2c for catalog matching and projection.
-* **IOImage:** Generates PNGs and other image formats for single-shot files or REST webserver tiles using GraphicsMagick or ImageMagick.
-* **IOPython:** Facilitates sending multiple arrays and attributes to Python for filtering, processing, or data generation.
-* **IORaw:** Reads and writes the specialized MRMS `.raw` binary format used between stage 1 and stage 2 mergers.
-* **IOGDAL:** Writes geospatial formats such as geoTIFFs using the Geospatial Data Abstraction Library (GDAL).
-* **IOHDF5:** Handles reading and parsing of HDF5 groups, datasets, attributes, and ODIM product information.
+RAPIO provides four primary base classes depending on what kind of executable you are building:
 
-## Data Types
-Spatial and grid data types are managed via dedicated factory modules:
-* **Internal Grids:** `LatLonGrid`, `TimeHeightGrid`, `LatLonHeightGrid`, and `RadialSet`.
-* **External Formats:** Modules for GDAL, GRIB2, HDF5, NetCDF, and generic Text outputs are loaded dynamically.
+| Base Class | Typical Use Case | Core Entry Point(s) |
+|---|---|---|
+| `RAPIOProgram` | Standalone CLI tools (`rdump`, `rMakeTerrain`, `rSimpleProgram`) | `declareOptions()`, `processOptions()`, `execute()` |
+| `RAPIOAlgorithm` | Event-driven real-time or archive algorithms (`rcopy`, `rNSE`, `rFusion1`, `rFusion2`) | `declareOptions()`, `processOptions()`, `processNewData()`, `processHeartbeat()` |
+| `PolarAlgorithm` | Multi-tilt polar radar algorithms (`rEchoTop`, `rLLSDPolar`, `rPolarVMax`, `rPolarVIL`) | Operates on `RadialSet` sweeps assembled into virtual `ElevationVolume`s |
+| `VolumeAlgorithm` | 3D Cartesian cube algorithms (`3DVIL`, `3DHDA`, `3DColumnStats`, `3DLayerAverage`, `3DSCIT`) | `createCallback()`, `processVolume()`, `writeFinalProducts()` — runs standalone **or** dynamically loaded inside `rFusionAlgs` |
+
+### Standard Lifecycle
+1. **`declareOptions(RAPIOOptions& o)`** — Registers command-line flags (`optional`, `boolean`, `require`), descriptions, and author metadata. Enables automatic `--help` generation and validation.
+2. **`processOptions(RAPIOOptions& o)`** — Extracts parsed CLI values (and `-iconfig` XML options) into member variables. Heavy startup work should be deferred to `execute()` or first data arrival.
+3. **Event Loop (`RAPIOAlgorithm`)** — Watchers feed new `Record` notifications into the algorithm, invoking `processNewData(RAPIOData& d)` and periodic `processHeartbeat(const Time& now, const Time& prev)` callbacks.
+
+> **Memory Management:** Unlike legacy WDSS-II (`SmartPtr`), RAPIO uses modern C++ (`std::shared_ptr`, `std::unique_ptr`, C++11–C++17) throughout its public API.
+
+---
+
+## Indexes (`base/index/`)
+
+An `IndexType` represents a metadata catalog of incoming data records. Indexes are specified via the `-i` option and instantiated through `IOIndex`:
+
+| Index Class | Purpose |
+|---|---|
+| `FileIndex` | Reads individual files directly from disk, inferring the IO module from file suffix mappings in `rapiosettings.xml`. |
+| `FMLIndex` | Reads MRMS/WDSS-II `.fml` (File Metadata List) files generated by upstream algorithms or ingestors. |
+| `XMLIndex` | Reads `code_index.xml` archive index files (such as those created by `rMakeIndex` or legacy WDSS-II). |
+| `WebIndex` | Polls a remote HTTP/HTTPS server for new metadata records (e.g., `http://host:8080/?source=KABR`). |
+| `StreamIndex` | Reads continuous real-time binary streams (e.g., NEXRAD Level II / TDWR LDM feeds). |
+| `RedisIndex` | Subscribes to Redis pub/sub channels for low-latency distributed record ingestion. |
+| `FakeIndex` | Generates synthetic radar/grid data records on the fly for pipeline testing without live feeds. |
+
+---
+
+## Watchers (`base/watcher/`)
+
+Watchers monitor data sources and emit `WatchEvent` notifications to registered `IOListener` instances inside the event loop:
+
+* **`FAMWatcher`**: Uses Linux `inotify` (File Alteration Monitor replacement) to react immediately to new files in watched directories without continuous polling.
+* **`DirWatcher`**: Performs periodic time-based directory scanning for environments where `inotify` is unavailable (e.g., certain network filesystems).
+* **`WebIndexWatcher`**: Periodically polls remote web index endpoints over HTTP/HTTPS via cURL.
+* **`EXEWatcher`**: Spawns and monitors external executables (via `posix_spawnp`) to ingest real-time output streams.
+* **`RedisWatcher`**: Listens on Redis channels (via `hiredis`) for real-time record notifications.
+
+---
+
+## Command-Line Plugins (`base/plugin/`)
+
+Plugins attach modular CLI flags and lifecycle hooks directly to `RAPIOProgram` / `RAPIOAlgorithm` subclasses so every tool shares consistent operational flags:
+
+| Plugin | CLI Flag(s) | Responsibility |
+|---|---|---|
+| `PluginIngestor` | `-i` | Configures one or more input index/stream sources. |
+| `PluginRecordFilter` | `-I` | Filters incoming records by product name, subtype, or pattern before loading data. |
+| `PluginProductOutput` | `-o` | Configures output destination directory, format, and directory layout. |
+| `PluginProductOutputFilter` | `-O` | Filters or routes specific output products (e.g., by product name or class such as `2D`). |
+| `PluginNotifier` | `-n` / `-l` | Emits downstream notifications when new output products are written. |
+| `PluginHeartbeat` | `-sync` | Fires cron-formatted timing pulses (`croncpp.h`) to keep algorithms synchronized on strict schedules. |
+| `PluginRealTime` | `-r` | Enables real-time operational mode (vs. offline archive replay). |
+| `PluginPartition` | Partition flags | Subdivides large geographic grids (e.g., CONUS) into parallel processing tiles. |
+| `PluginTerrainBlockage` | Terrain flags | Loads DEM-derived beam blockage tables for radar occlusion awareness. |
+| `PluginVolume` | Volume flags | Manages 3D Cartesian volume grid specifications (bounds, spacing, height levels). |
+| `PluginVolumeValueResolver` | Resolver flags | Selects and configures Stage-1 polar-to-Cartesian interpolation resolvers. |
+| `PluginWebserver` | `-web` | Embeds an HTTP/HTTPS REST server (`Simple-Web-Server`) for live status, tiles, or API queries. |
+
+---
+
+## Notifiers (`base/notifier/`)
+
+When an algorithm writes an output product, `RecordNotifier` dispatches metadata notifications to downstream consumers:
+
+* **`FMLRecordNotifier`**: Writes MRMS/WDSS-II compatible `.fml` metadata files for `FAMWatcher` / `FMLIndex` consumers.
+* **`EXERecordNotifier`**: Invokes an external command or script with product metadata (e.g., LDM/RDM queue insertion or AWS upload).
+* **`RedisRecordNotifier`**: Publishes record metadata to a Redis channel for real-time `RedisWatcher` subscribers (requires `hiredis`).
+
+---
+
+## Data History & Caching (`base/history/`)
+
+Algorithms that require multiple moments, elevation tilts, or environmental grids simultaneously use the `base/history/` utilities:
+
+* **`DataTypeGroup`**: Maintains a time-windowed cache of incoming `DataType` objects with automatic expiration/purging (for example, `rFusionAlgs` uses a shared 60-minute `DataTypeGroup` to hold 2D NSE isotherm grids for all loaded volume plugins).
+* **`DataTypeHistory`**: Groups incoming sweeps by subtype/time so multi-moment algorithms (e.g., requiring Reflectivity + Velocity + ZDR at the same elevation) can trigger once a full set arrives.
+* **`Volume` / `VolumeOf1` / `VolumeOfN`**: Tracks single-radar and multi-radar virtual volumes across elevation scans.
+
+---
+
+## Image & Grid Processing Pipeline (`base/image/`)
+
+RAPIO includes a reusable `ArrayPipeline` framework (`rArrayPipeline.cc`) for filtering and resampling 2D/3D arrays:
+
+* **Samplers / Interpolators**: `NearestNeighbor`, `Bilinear`, `Cressman`.
+* **Filters**: `DespeckleFilter`, `DilateFilter`, `OutlierFilter`, `PercentFilter`, `PointFilter`, `SavitzkyGolayFilter`, `ThresholdFilter`, and `OpenCVFilter` (when built with `RAPIO_BUILD_OPENCV=ON`).
+* **Boundary Policies**: `BoundWrap` (for azimuth wrap-around) and `BoundClamp` (`rArrayBoundary.h`).
+
+---
+
+## Related Pages
+* **[Data Types & Formats](Data-Types-and-Formats)** — Detailed reference for in-memory `DataType` classes and dynamically loaded IO modules.
+* **[Configuration Guide](Configuration-Guide)** — Configuring logging, IO modules, sparse compression, and XML algorithm configs.
+* **[Examples & Tests](Examples-and-Tests)** — Code examples demonstrating `RAPIOProgram`, `RAPIOAlgorithm`, and `DataTypeHistory`.
